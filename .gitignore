@@ -1,0 +1,27 @@
+# Telegram credentials and account data
+.env
+telegram_config.json
+vars.txt
+
+# Authentication sessions
+sessions/
+*.session
+*.session-journal
+
+# Exported member data and operation state
+members/
+target_grp.txt
+
+# Python-generated files
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+
+# Editors and operating-system files
+.vscode/
+.idea/
+.DS_Store

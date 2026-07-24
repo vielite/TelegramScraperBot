@@ -1,0 +1,161 @@
+HOW TO USE
+==========
+
+1. Install dependencies
+-----------------------
+
+Run:
+
+    python -m pip install -r requirements.txt
+
+
+2. Configure API credentials and accounts
+-----------------------------------------
+
+Copy .env.example to .env:
+
+    cp .env.example .env
+
+On Windows Command Prompt:
+
+    copy .env.example .env
+
+Edit .env and set:
+
+    TELEGRAM_API_ID=your_numeric_api_id
+    TELEGRAM_API_HASH=your_api_hash
+
+Run:
+
+    python manager.py
+
+Choose option 1 to add accounts.
+
+- Enter each phone number.
+- API credentials are loaded from .env and are never requested in the menu.
+- The same .env credentials are used for every account.
+- Restart the bot after changing .env.
+
+Older vars.txt files are migrated automatically. Legacy phone numbers are
+retained, but credentials stored in vars.txt or telegram_config.json are
+ignored. Credentials are removed from telegram_config.json on first load;
+after confirming migration, delete the obsolete vars.txt file.
+telegram_config.json stores phone numbers only.
+
+
+3. Export visible members or observed message authors
+-----------------------------------------------------
+
+Run:
+
+    python scraperbot.py
+
+Choose a configured account, then enter any supported group reference:
+
+- Public username: ThisGroup or @ThisGroup
+- Public link: https://t.me/ThisGroup
+- Private invite: https://t.me/+INVITE_HASH
+- Legacy private invite: https://t.me/joinchat/INVITE_HASH
+- Exact title of a private group the account has already joined
+
+A private invite joins the selected account to the group. If the group
+requires administrator approval, wait for approval and run the scraper again.
+Telegram must allow the account to view the member list; this tool cannot
+bypass hidden-member or administrator restrictions.
+
+Choose the activity filter and whether to export administrators separately.
+The direct result is saved in members/members.csv.
+
+If Telegram does not expose the member list, interrupts the direct export, or
+returns fewer participants than the group's reported count, the tool always
+offers the "Extract hidden members? [y/n]" secondary scan. A complete direct
+enumeration skips that prompt even when activity filters or bot exclusion
+reduce the number of CSV rows. The secondary scan reads message history already
+visible to the selected account. This is not a hidden-member bypass or a
+complete/current member list. It collects only unique non-bot user accounts
+found as authors of visible messages. Silent members, anonymous or
+send-as-channel posts, deleted accounts, service messages, and inaccessible or
+deleted history are not included. Authors who have left the group may still
+appear.
+
+After confirmation, the secondary scan immediately inspects all accessible
+history without another limit prompt. The separate result is saved in
+members/hidden_members.csv with message counts and first/last observed dates.
+The selected activity filter is applied to the last observed message date, not
+the author's possibly private presence status. "Not active in the last month"
+means no message from that observed author was found in that window; it does
+not prove inactivity. The existing members.csv is preserved when Telegram
+rejects direct member-list access.
+
+
+4. Add consenting members to a destination group
+------------------------------------------------
+
+Run:
+
+    python useradderbot.py
+
+Choose "Start a new CSV adding operation", then:
+
+- Enter the CSV path, or press Enter to use members/members.csv.
+- Select the configured phone numbers to use by list number, for example
+  1,3, or enter all.
+- Choose how many CSV member rows each phone account should process.
+- Enter the public username/link, private invite link, or exact joined-group
+  title of the destination.
+- Review the operation summary and confirm it.
+
+The accounts are selected from the displayed configuration order. Used
+accounts rotate to the end of that order after workers are launched.
+
+Every selected sending account must have access to a private destination. If
+even one selected account cannot log in or access the destination, the
+operation is cancelled before the source CSV is changed.
+
+The shared API credentials are loaded from .env and are never placed on the
+worker command line.
+
+Workers resolve members by username. A username-less member can be resolved by
+ID only if that sending account has already encountered the member in its own
+Telegram session; access hashes cannot be reused between accounts.
+
+Each operation gets a unique directory under members/jobs/. It contains:
+
+- source_backup.csv: the untouched CSV as it existed before distribution
+- one resumable batch CSV for each phone account
+
+Undistributed rows stay in the source CSV. Rows assigned to a worker that
+cannot launch are returned to the source CSV. The number entered for each
+phone controls attempted CSV rows, not guaranteed additions; Telegram privacy
+settings, existing membership, permissions, and rate limits still apply.
+
+For compatibility, running python tgadderbot.py opens the same menu.
+
+
+Troubleshooting
+---------------
+
+LOGIN FAILS
+    Confirm TELEGRAM_API_ID and TELEGRAM_API_HASH are set correctly in .env,
+    then restart the bot. Two-step verification is supported when Telegram
+    asks for the password.
+
+PRIVATE GROUP CANNOT BE FOUND
+    Use a valid invite link, or first join the group and enter its exact title.
+    Invite links that require approval work only after an administrator
+    approves each account.
+
+MEMBERS CANNOT BE EXPORTED
+    Telegram may hide the member list or require administrator privileges.
+    Being able to open a group does not always grant member-list access. The
+    optional observed-author scan can collect users found in visible message
+    history, but it cannot reveal silent or otherwise hidden members.
+
+MEMBERS CANNOT BE INVITED
+    The sending account may lack permission, the user may block invitations,
+    or Telegram may rate-limit the account. Appearing in an observed-author
+    export does not mean that the user consented to an invitation. Do not try
+    to bypass these limits.
+
+
+Author: vielite
