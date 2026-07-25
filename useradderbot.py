@@ -56,7 +56,29 @@ CSV_FIELDS = [
     "group id",
     "status",
 ]
-REQUIRED_CSV_FIELDS = set(CSV_FIELDS[:5])
+EVIDENCE_CSV_FIELDS = [
+    "username",
+    "user_id",
+    "access_hash",
+    "group",
+    "group_id",
+    "status",
+    "authored_messages",
+    "join_events",
+    "reaction_messages",
+    "leave_events",
+    "last_membership_event",
+    "last_membership_event_type",
+    "first_observed",
+    "last_observed",
+    "sources",
+    "source_account",
+    "membership_status",
+]
+LEGACY_REQUIRED_CSV_FIELDS = set(CSV_FIELDS[:5])
+EVIDENCE_REQUIRED_CSV_FIELDS = set(EVIDENCE_CSV_FIELDS[:5])
+EVIDENCE_OPTIONAL_CSV_FIELDS = EVIDENCE_CSV_FIELDS[6:]
+REQUIRED_CSV_FIELDS = LEGACY_REQUIRED_CSV_FIELDS
 
 
 @dataclass(frozen=True)
@@ -90,28 +112,62 @@ def read_users(path: Path) -> list[dict[str, str]]:
     users: list[dict[str, str]] = []
     with path.open(encoding="utf-8-sig", newline="") as handle:
         rows = csv.DictReader(handle)
-        if rows.fieldnames is None or not REQUIRED_CSV_FIELDS.issubset(
-            rows.fieldnames
-        ):
+        fieldnames = set(rows.fieldnames or ())
+        legacy_schema = LEGACY_REQUIRED_CSV_FIELDS.issubset(fieldnames)
+        evidence_schema = EVIDENCE_REQUIRED_CSV_FIELDS.issubset(fieldnames)
+        if not legacy_schema and not evidence_schema:
             raise ValueError(
-                f"{path} must contain: "
-                + ", ".join(sorted(REQUIRED_CSV_FIELDS))
+                f"{path} must contain either: "
+                + ", ".join(sorted(LEGACY_REQUIRED_CSV_FIELDS))
+                + " or "
+                + ", ".join(sorted(EVIDENCE_REQUIRED_CSV_FIELDS))
             )
         for row in rows:
-            users.append(
-                {
-                    "username": row.get("username", ""),
-                    "user_id": row.get("user id", ""),
-                    "access_hash": row.get("access hash", ""),
-                    "group": row.get("group", ""),
-                    "group_id": row.get("group id", ""),
-                    "status": row.get("status", ""),
-                }
-            )
+            user = {
+                "username": row.get("username", ""),
+                "user_id": row.get(
+                    "user_id",
+                    row.get("user id", ""),
+                ),
+                "access_hash": row.get(
+                    "access_hash",
+                    row.get("access hash", ""),
+                ),
+                "group": row.get("group", ""),
+                "group_id": row.get(
+                    "group_id",
+                    row.get("group id", ""),
+                ),
+                "status": row.get("status", ""),
+            }
+            for field_name in EVIDENCE_OPTIONAL_CSV_FIELDS:
+                if field_name in fieldnames:
+                    user[field_name] = row.get(field_name, "")
+            users.append(user)
     return users
 
 
 def _write_user_rows(handle, users: list[dict[str, str]]) -> None:
+    evidence_schema = any(
+        any(field_name in user for field_name in EVIDENCE_OPTIONAL_CSV_FIELDS)
+        for user in users
+    )
+    if evidence_schema:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=EVIDENCE_CSV_FIELDS,
+            lineterminator="\n",
+        )
+        writer.writeheader()
+        for user in users:
+            writer.writerow(
+                {
+                    field_name: user.get(field_name, "")
+                    for field_name in EVIDENCE_CSV_FIELDS
+                }
+            )
+        return
+
     writer = csv.writer(handle, lineterminator="\n")
     writer.writerow(CSV_FIELDS)
     for user in users:

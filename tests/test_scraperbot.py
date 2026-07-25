@@ -204,6 +204,7 @@ class MemberExportTests(unittest.TestCase):
             result,
             scraperbot.MemberExportResult(3, False, False),
         )
+        self.assertEqual(result.current_member_ids, frozenset({1, 2, 3}))
 
     def test_complete_enumeration_ignores_filtered_out_bots(self):
         participants = [
@@ -245,6 +246,7 @@ class MemberExportTests(unittest.TestCase):
             result,
             scraperbot.MemberExportResult(1, False, True),
         )
+        self.assertEqual(result.current_member_ids, frozenset({1}))
 
 
 class ObservedAuthorExportTests(unittest.TestCase):
@@ -293,21 +295,25 @@ class ObservedAuthorExportTests(unittest.TestCase):
         self.assertFalse(result.interrupted)
         self.assertEqual(len(rows), 2)
         rows_by_username = {row["username"]: row for row in rows}
-        self.assertEqual(rows_by_username["alice"]["user id"], "11")
-        self.assertEqual(rows_by_username["alice"]["access hash"], "111")
-        self.assertEqual(rows_by_username["alice"]["observed messages"], "2")
+        self.assertEqual(rows_by_username["alice"]["user_id"], "11")
+        self.assertEqual(rows_by_username["alice"]["access_hash"], "111")
+        self.assertEqual(rows_by_username["alice"]["authored_messages"], "2")
         self.assertEqual(
-            rows_by_username["alice"]["first observed message"],
+            rows_by_username["alice"]["first_observed"],
             older.isoformat(),
         )
         self.assertEqual(
-            rows_by_username["alice"]["last observed message"],
+            rows_by_username["alice"]["last_observed"],
             newer.isoformat(),
         )
-        self.assertEqual(rows_by_username["bob"]["observed messages"], "2")
+        self.assertEqual(rows_by_username["bob"]["authored_messages"], "2")
         self.assertEqual(
-            rows_by_username["alice"]["source"],
-            "visible message history; membership unverified",
+            rows_by_username["alice"]["sources"],
+            "message_author",
+        )
+        self.assertEqual(
+            rows_by_username["alice"]["membership_status"],
+            "observed_active",
         )
         self.assertEqual(unresolved_first.get_sender_calls, 1)
         self.assertEqual(unresolved_duplicate.get_sender_calls, 0)
@@ -343,7 +349,7 @@ class ObservedAuthorExportTests(unittest.TestCase):
             with output.open(encoding="utf-8", newline="") as handle:
                 row = next(csv.DictReader(handle))
 
-        self.assertEqual(row["access hash"], "")
+        self.assertEqual(row["access_hash"], "")
 
     def test_flood_wait_preserves_partial_observed_export(self):
         observed_at = datetime.datetime(
@@ -395,22 +401,35 @@ class ObservedAuthorExportTests(unittest.TestCase):
                 "existing observed export\n",
             )
 
-    def test_activity_filter_uses_last_observed_message_date(self):
+    def test_activity_filter_uses_last_authored_or_reaction_date(self):
         today = datetime.date(2026, 7, 24)
         user = types.User(id=11, username="alice")
         recent = scraperbot.ObservedAuthor(
             user=user,
             last_observed=datetime.datetime(2026, 7, 20),
+            last_activity=datetime.datetime(2026, 7, 20),
         )
         old = scraperbot.ObservedAuthor(
             user=user,
             last_observed=datetime.datetime(2026, 6, 1),
+            last_activity=datetime.datetime(2026, 6, 1),
+        )
+        service_only = scraperbot.ObservedAuthor(
+            user=user,
+            last_observed=datetime.datetime(2026, 7, 24),
+            join_events=1,
         )
 
         self.assertTrue(scraperbot.include_observation(recent, 2, today))
         self.assertFalse(scraperbot.include_observation(old, 2, today))
         self.assertFalse(scraperbot.include_observation(recent, 4, today))
         self.assertTrue(scraperbot.include_observation(old, 4, today))
+        self.assertFalse(
+            scraperbot.include_observation(service_only, 1, today)
+        )
+        self.assertTrue(
+            scraperbot.include_observation(service_only, 4, today)
+        )
 
 
 class SecondaryExportDefaultsTests(unittest.TestCase):
@@ -494,6 +513,8 @@ class MainFallbackTests(unittest.TestCase):
             self.group,
             None,
             activity_choice=0,
+            source_account="+111",
+            verified_current_ids=frozenset(),
         )
         self.assertEqual(input_mock.call_count, 4)
         self.assertIn("[y/n]", input_mock.call_args_list[3].args[0])
@@ -574,6 +595,8 @@ class MainFallbackTests(unittest.TestCase):
             self.group,
             None,
             activity_choice=0,
+            source_account="+111",
+            verified_current_ids=frozenset(),
         )
         self.client.disconnect.assert_called_once_with()
 

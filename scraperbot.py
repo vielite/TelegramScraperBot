@@ -5,13 +5,13 @@ import datetime
 import os
 import random
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from time import sleep
 
 import pyfiglet
 from colorama import Fore, init
-from telethon import errors, types
+from telethon import errors, functions, types
 from telethon.sync import TelegramClient
 from telethon.tl.types import (
     ChannelParticipantsAdmins,
@@ -54,13 +54,26 @@ MEMBER_FIELDS = [
     "group id",
     "status",
 ]
-OBSERVED_AUTHOR_FIELDS = [
-    *MEMBER_FIELDS,
-    "observed messages",
-    "first observed message",
-    "last observed message",
-    "source",
+OBSERVED_EVIDENCE_FIELDS = [
+    "username",
+    "user_id",
+    "access_hash",
+    "group",
+    "group_id",
+    "status",
+    "authored_messages",
+    "join_events",
+    "reaction_messages",
+    "leave_events",
+    "last_membership_event",
+    "last_membership_event_type",
+    "first_observed",
+    "last_observed",
+    "sources",
+    "source_account",
+    "membership_status",
 ]
+REACTION_PAGE_SIZE = 100
 
 
 @dataclass(frozen=True)
@@ -68,6 +81,11 @@ class MemberExportResult:
     written: int
     list_unavailable: bool = False
     complete: bool = True
+    current_member_ids: frozenset[int] = field(
+        default_factory=frozenset,
+        compare=False,
+        repr=False,
+    )
 
 
 @dataclass(frozen=True)
@@ -77,14 +95,38 @@ class ObservedExportResult:
     interrupted: bool = False
     history_unavailable: bool = False
     output_saved: bool = True
+    reaction_messages_scanned: int = 0
+    reaction_pages_scanned: int = 0
+    reaction_visibility_limited: bool = False
 
 
 @dataclass
 class ObservedAuthor:
-    user: types.User
-    message_count: int = 0
+    user: types.User | None = None
+    user_id: int | None = None
+    authored_messages: int = 0
+    join_events: int = 0
+    reaction_messages: int = 0
+    leave_events: int = 0
     first_observed: datetime.datetime | None = None
     last_observed: datetime.datetime | None = None
+    last_activity: datetime.datetime | None = None
+    last_membership_event: datetime.datetime | None = None
+    last_membership_event_type: str = ""
+    last_membership_message_id: int = 0
+    sources: set[str] = field(default_factory=set)
+    source_account: str = ""
+    current_member_verified: bool = False
+
+    def __post_init__(self) -> None:
+        if self.user_id is None and self.user is not None:
+            self.user_id = self.user.id
+
+    @property
+    def message_count(self) -> int:
+        """Backward-compatible alias for the old observed-author field."""
+
+        return self.authored_messages
 
 
 def banner() -> None:
@@ -168,6 +210,53 @@ def write_member(writer: csv.writer, group, member) -> None:
     writer.writerow(member_row(group, member))
 
 
+def _is_human_user(user: object) -> bool:
+    return (
+        isinstance(user, types.User)
+        and not getattr(user, "bot", False)
+        and not getattr(user, "deleted", False)
+    )
+
+
+def _normalized_time(
+    value: datetime.datetime | None,
+) -> datetime.datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=datetime.timezone.utc)
+    return value.astimezone(datetime.timezone.utc)
+
+
+def _user_quality(user: types.User | None) -> tuple[int, int, int, int]:
+    if not _is_human_user(user):
+        return (0, 0, 0, 0)
+    return (
+        int(not getattr(user, "min", False)),
+        int(getattr(user, "access_hash", None) is not None),
+        int(bool(getattr(user, "username", None))),
+        int(getattr(user, "status", None) is not None),
+    )
+
+
+def _preferred_user(
+    current: types.User | None,
+    candidate: types.User | None,
+) -> types.User | None:
+    if _user_quality(candidate) > _user_quality(current):
+        return candidate
+    return current
+
+
+def _exclude_user_id(
+    observations: dict[int, ObservedAuthor],
+    excluded_user_ids: set[int],
+    user_id: int,
+) -> None:
+    excluded_user_ids.add(user_id)
+    observations.pop(user_id, None)
+
+
 def _resolved_message_user(
     message,
     sender_cache: dict[int, types.User | None],
@@ -175,25 +264,32 @@ def _resolved_message_user(
     sender_id = getattr(message, "sender_id", None)
     if sender_id is None or sender_id <= 0:
         return None
-    if sender_id in sender_cache:
-        return sender_cache[sender_id]
 
-    sender = getattr(message, "sender", None)
-    if sender is None or getattr(sender, "min", False):
+    cached_present = sender_id in sender_cache
+    cached = sender_cache.get(sender_id)
+    raw_sender = getattr(message, "sender", None)
+    if isinstance(raw_sender, types.User) and not _is_human_user(raw_sender):
+        return None
+
+    sender = raw_sender if _is_human_user(raw_sender) else None
+    if (
+        (sender is None or getattr(sender, "min", False))
+        and (cached is None or getattr(cached, "min", False))
+        and not cached_present
+    ):
         get_sender = getattr(message, "get_sender", None)
         if callable(get_sender):
             try:
-                sender = get_sender()
-            except errors.FloodWaitError:
+                resolved = get_sender()
+                if _is_human_user(resolved):
+                    sender = _preferred_user(sender, resolved)
+            except (errors.FloodWaitError, errors.FloodPremiumWaitError):
                 raise
             except (errors.RPCError, ValueError, ConnectionError):
-                sender = None
+                pass
 
-    if (
-        not isinstance(sender, types.User)
-        or getattr(sender, "bot", False)
-        or getattr(sender, "deleted", False)
-    ):
+    sender = _preferred_user(cached, sender)
+    if sender is None:
         sender_cache[sender_id] = None
         return None
 
@@ -201,13 +297,42 @@ def _resolved_message_user(
     return sender
 
 
-def _record_observation(
+def _upsert_observation(
     observations: dict[int, ObservedAuthor],
-    user: types.User,
+    user_id: int,
+    user: types.User | None,
+    *,
+    source_account: str,
+    excluded_user_ids: set[int],
+) -> ObservedAuthor | None:
+    if user_id <= 0 or user_id in excluded_user_ids:
+        return None
+    if user is not None and not _is_human_user(user):
+        _exclude_user_id(observations, excluded_user_ids, user_id)
+        return None
+
+    observation = observations.get(user_id)
+    if observation is None:
+        observation = ObservedAuthor(
+            user=user,
+            user_id=user_id,
+            source_account=source_account,
+        )
+        observations[user_id] = observation
+    else:
+        observation.user = _preferred_user(observation.user, user)
+        if not observation.source_account:
+            observation.source_account = source_account
+    return observation
+
+
+def _touch_observation(
+    observation: ObservedAuthor,
     observed_at: datetime.datetime | None,
+    *,
+    activity: bool,
 ) -> None:
-    observation = observations.setdefault(user.id, ObservedAuthor(user=user))
-    observation.message_count += 1
+    observed_at = _normalized_time(observed_at)
     if observed_at is None:
         return
     if (
@@ -220,10 +345,321 @@ def _record_observation(
         or observed_at > observation.last_observed
     ):
         observation.last_observed = observed_at
+    if activity and (
+        observation.last_activity is None
+        or observed_at > observation.last_activity
+    ):
+        observation.last_activity = observed_at
+
+
+def _record_author_observation(
+    observations: dict[int, ObservedAuthor],
+    user: types.User,
+    observed_at: datetime.datetime | None,
+    *,
+    source_account: str,
+    excluded_user_ids: set[int],
+) -> None:
+    observation = _upsert_observation(
+        observations,
+        user.id,
+        user,
+        source_account=source_account,
+        excluded_user_ids=excluded_user_ids,
+    )
+    if observation is None:
+        return
+    observation.authored_messages += 1
+    observation.sources.add("message_author")
+    _touch_observation(observation, observed_at, activity=True)
+
+
+def _record_membership_evidence(
+    observations: dict[int, ObservedAuthor],
+    user_id: int,
+    user: types.User | None,
+    observed_at: datetime.datetime | None,
+    message_id: int,
+    event_type: str,
+    *,
+    source_account: str,
+    excluded_user_ids: set[int],
+) -> None:
+    observation = _upsert_observation(
+        observations,
+        user_id,
+        user,
+        source_account=source_account,
+        excluded_user_ids=excluded_user_ids,
+    )
+    if observation is None:
+        return
+
+    source = f"service_{event_type}"
+    observation.sources.add(source)
+    if event_type in {"join", "add"}:
+        observation.join_events += 1
+    elif event_type in {"leave", "remove"}:
+        observation.leave_events += 1
+
+    observed_at = _normalized_time(observed_at)
+    _touch_observation(observation, observed_at, activity=False)
+    current_at = observation.last_membership_event
+    if (
+        current_at is None
+        or (observed_at is not None and observed_at > current_at)
+        or (
+            observed_at == current_at
+            and message_id > observation.last_membership_message_id
+        )
+    ):
+        observation.last_membership_event = observed_at
+        observation.last_membership_event_type = source
+        observation.last_membership_message_id = message_id
+
+
+def _service_action_entities(message) -> dict[int, types.User]:
+    entities: dict[int, types.User] = {}
+    for entity in getattr(message, "action_entities", None) or ():
+        if isinstance(entity, types.User):
+            entities[entity.id] = entity
+    return entities
+
+
+def _record_service_message(
+    message,
+    observations: dict[int, ObservedAuthor],
+    sender_cache: dict[int, types.User | None],
+    *,
+    source_account: str,
+    excluded_user_ids: set[int],
+) -> None:
+    action = getattr(message, "action", None)
+    observed_at = getattr(message, "date", None)
+    message_id = int(getattr(message, "id", 0) or 0)
+    action_entities = _service_action_entities(message)
+    for entity in action_entities.values():
+        if _is_human_user(entity):
+            sender_cache[entity.id] = _preferred_user(
+                sender_cache.get(entity.id),
+                entity,
+            )
+        elif isinstance(entity, types.User):
+            _exclude_user_id(
+                observations,
+                excluded_user_ids,
+                entity.id,
+            )
+
+    if isinstance(action, types.MessageActionChatAddUser):
+        for user_id in action.users:
+            user = (
+                action_entities.get(user_id)
+                or sender_cache.get(user_id)
+                or getattr(observations.get(user_id), "user", None)
+            )
+            _record_membership_evidence(
+                observations,
+                user_id,
+                user,
+                observed_at,
+                message_id,
+                "add",
+                source_account=source_account,
+                excluded_user_ids=excluded_user_ids,
+            )
+        return
+
+    if isinstance(
+        action,
+        (
+            types.MessageActionChatJoinedByLink,
+            types.MessageActionChatJoinedByRequest,
+        ),
+    ):
+        user_id = getattr(message, "sender_id", None)
+        if user_id is None or user_id <= 0:
+            return
+        raw_sender = getattr(message, "sender", None)
+        if isinstance(raw_sender, types.User) and not _is_human_user(
+            raw_sender
+        ):
+            _exclude_user_id(
+                observations,
+                excluded_user_ids,
+                user_id,
+            )
+            return
+        user = _resolved_message_user(message, sender_cache)
+        if user is None:
+            user = getattr(observations.get(user_id), "user", None)
+        _record_membership_evidence(
+            observations,
+            user_id,
+            user,
+            observed_at,
+            message_id,
+            "join",
+            source_account=source_account,
+            excluded_user_ids=excluded_user_ids,
+        )
+        return
+
+    if isinstance(action, types.MessageActionChatDeleteUser):
+        user_id = action.user_id
+        user = (
+            action_entities.get(user_id)
+            or sender_cache.get(user_id)
+            or getattr(observations.get(user_id), "user", None)
+        )
+        _record_membership_evidence(
+            observations,
+            user_id,
+            user,
+            observed_at,
+            message_id,
+            (
+                "leave"
+                if getattr(message, "sender_id", None) == user_id
+                else "remove"
+            ),
+            source_account=source_account,
+            excluded_user_ids=excluded_user_ids,
+        )
+
+
+def _iter_reaction_pages(client, peer, message_id: int):
+    offset: str | None = None
+    seen_offsets: set[str] = set()
+    while True:
+        page = client(
+            functions.messages.GetMessageReactionsListRequest(
+                peer=peer,
+                id=message_id,
+                limit=REACTION_PAGE_SIZE,
+                reaction=None,
+                offset=offset,
+            )
+        )
+        yield page
+        next_offset = getattr(page, "next_offset", None)
+        if not next_offset or next_offset in seen_offsets:
+            return
+        seen_offsets.add(next_offset)
+        offset = next_offset
+
+
+def _reaction_users(page) -> list[tuple[types.User, datetime.datetime | None]]:
+    users_by_id = {
+        user.id: user
+        for user in getattr(page, "users", ())
+        if _is_human_user(user)
+    }
+    users: dict[int, tuple[types.User, datetime.datetime | None]] = {}
+    for reaction in getattr(page, "reactions", ()):
+        peer = getattr(reaction, "peer_id", None)
+        if not isinstance(peer, types.PeerUser):
+            continue
+        user = users_by_id.get(peer.user_id)
+        if user is None:
+            continue
+        observed_at = _normalized_time(getattr(reaction, "date", None))
+        existing = users.get(user.id)
+        if (
+            existing is None
+            or (
+                observed_at is not None
+                and (
+                    existing[1] is None
+                    or observed_at > existing[1]
+                )
+            )
+        ):
+            users[user.id] = (user, observed_at)
+    return list(users.values())
+
+
+def _record_reaction_observation(
+    observations: dict[int, ObservedAuthor],
+    user: types.User,
+    observed_at: datetime.datetime | None,
+    *,
+    source_account: str,
+    excluded_user_ids: set[int],
+) -> None:
+    observation = _upsert_observation(
+        observations,
+        user.id,
+        user,
+        source_account=source_account,
+        excluded_user_ids=excluded_user_ids,
+    )
+    if observation is None:
+        return
+    observation.reaction_messages += 1
+    observation.sources.add("reaction")
+    _touch_observation(observation, observed_at, activity=True)
+
+
+def _membership_status(observation: ObservedAuthor) -> str:
+    if observation.current_member_verified:
+        return "current_member_verified"
+    if observation.last_membership_event_type in {
+        "service_leave",
+        "service_remove",
+    }:
+        event_at = observation.last_membership_event
+        if (
+            event_at is None
+            or observation.last_activity is None
+            or event_at >= observation.last_activity
+        ):
+            return "left_or_removed"
+    if observation.last_membership_event_type in {
+        "service_join",
+        "service_add",
+    }:
+        return "historically_joined"
+    if observation.authored_messages or observation.reaction_messages:
+        return "observed_active"
+    return "membership_unverified"
 
 
 def _date_text(value: datetime.datetime | None) -> str:
     return value.isoformat() if value is not None else ""
+
+
+def _evidence_row(group, observation: ObservedAuthor) -> dict[str, object]:
+    user = observation.user
+    access_hash = getattr(user, "access_hash", None) if user is not None else None
+    if user is not None and getattr(user, "min", False):
+        access_hash = None
+    sources = set(observation.sources)
+    if observation.current_member_verified:
+        sources.add("direct_member_list")
+    return {
+        "username": getattr(user, "username", None) or "",
+        "user_id": observation.user_id or "",
+        "access_hash": access_hash or "",
+        "group": group.title,
+        "group_id": group.id,
+        "status": status_value(user) if user is not None else "",
+        "authored_messages": observation.authored_messages,
+        "join_events": observation.join_events,
+        "reaction_messages": observation.reaction_messages,
+        "leave_events": observation.leave_events,
+        "last_membership_event": _date_text(
+            observation.last_membership_event
+        ),
+        "last_membership_event_type": (
+            observation.last_membership_event_type
+        ),
+        "first_observed": _date_text(observation.first_observed),
+        "last_observed": _date_text(observation.last_observed),
+        "sources": ";".join(sorted(sources)),
+        "source_account": observation.source_account,
+        "membership_status": _membership_status(observation),
+    }
 
 
 def scan_progress_text(messages_scanned: int, users_found: int) -> str:
@@ -241,10 +677,10 @@ def include_observation(
 ) -> bool:
     if choice == 0:
         return True
-    if observation.last_observed is None:
-        return False
+    if observation.last_activity is None:
+        return choice == 4
 
-    observed_date = observation.last_observed.date()
+    observed_date = observation.last_activity.date()
     if choice == 1:
         earliest = today - datetime.timedelta(days=1)
         return earliest <= observed_date <= today
@@ -267,26 +703,129 @@ def export_observed_authors(
     *,
     activity_choice: int = 0,
     output: Path | None = None,
+    source_account: str = "",
+    verified_current_ids: frozenset[int] | set[int] | None = None,
+    scan_reactions: bool = True,
 ) -> ObservedExportResult:
     MEMBERS_DIR.mkdir(parents=True, exist_ok=True)
     output = output or HIDDEN_MEMBERS_FILE
     partial_output = output.with_name(output.name + ".part")
     observations: dict[int, ObservedAuthor] = {}
     sender_cache: dict[int, types.User | None] = {}
+    excluded_user_ids: set[int] = set()
+    verified_current_ids = set(verified_current_ids or ())
+    seen_reaction_pairs: set[tuple[int, int]] = set()
     messages_scanned = 0
+    reaction_messages_scanned = 0
+    reaction_pages_scanned = 0
+    reaction_visibility_limited = False
+    reaction_scan_enabled = scan_reactions
+    reaction_peer = None
     interrupted = False
     history_unavailable = False
 
     try:
         for message in client.iter_messages(group, limit=message_limit):
             messages_scanned += 1
-            if not isinstance(message, types.MessageService):
-                user = _resolved_message_user(message, sender_cache)
-                if user is not None:
-                    _record_observation(
+            if isinstance(message, types.MessageService):
+                _record_service_message(
+                    message,
+                    observations,
+                    sender_cache,
+                    source_account=source_account,
+                    excluded_user_ids=excluded_user_ids,
+                )
+            else:
+                raw_sender = getattr(message, "sender", None)
+                if isinstance(raw_sender, types.User) and not _is_human_user(
+                    raw_sender
+                ):
+                    _exclude_user_id(
                         observations,
-                        user,
-                        getattr(message, "date", None),
+                        excluded_user_ids,
+                        raw_sender.id,
+                    )
+                else:
+                    user = _resolved_message_user(message, sender_cache)
+                    if user is not None:
+                        _record_author_observation(
+                            observations,
+                            user,
+                            getattr(message, "date", None),
+                            source_account=source_account,
+                            excluded_user_ids=excluded_user_ids,
+                        )
+
+            message_reactions = getattr(message, "reactions", None)
+            if message_reactions is not None and not getattr(
+                message_reactions,
+                "can_see_list",
+                False,
+            ):
+                reaction_visibility_limited = True
+            if (
+                reaction_scan_enabled
+                and message_reactions is not None
+                and getattr(message_reactions, "can_see_list", False)
+            ):
+                try:
+                    if reaction_peer is None:
+                        reaction_peer = client.get_input_entity(group)
+                    reaction_messages_scanned += 1
+                    message_id = int(message.id)
+                    for page in _iter_reaction_pages(
+                        client,
+                        reaction_peer,
+                        message_id,
+                    ):
+                        reaction_pages_scanned += 1
+                        for page_user in getattr(page, "users", ()):
+                            if (
+                                isinstance(page_user, types.User)
+                                and not _is_human_user(page_user)
+                            ):
+                                _exclude_user_id(
+                                    observations,
+                                    excluded_user_ids,
+                                    page_user.id,
+                                )
+                        for reactor, reacted_at in _reaction_users(page):
+                            reaction_key = (message_id, reactor.id)
+                            if reaction_key in seen_reaction_pairs:
+                                continue
+                            seen_reaction_pairs.add(reaction_key)
+                            _record_reaction_observation(
+                                observations,
+                                reactor,
+                                reacted_at or getattr(message, "date", None),
+                                source_account=source_account,
+                                excluded_user_ids=excluded_user_ids,
+                            )
+                except (
+                    errors.FloodWaitError,
+                    errors.FloodPremiumWaitError,
+                ):
+                    raise
+                except errors.MessageIdInvalidError:
+                    continue
+                except (
+                    errors.BroadcastForbiddenError,
+                    errors.ChannelInvalidError,
+                    errors.ChatAdminRequiredError,
+                ) as exc:
+                    reaction_scan_enabled = False
+                    reaction_visibility_limited = True
+                    print(
+                        f"\n{error}{r} Telegram did not expose the remaining "
+                        f"reaction user lists: {exc}{rs}"
+                    )
+                except (errors.RPCError, ValueError, ConnectionError) as exc:
+                    reaction_scan_enabled = False
+                    reaction_visibility_limited = True
+                    print(
+                        f"\n{error}{r} Reaction-user retrieval stopped: {exc}. "
+                        "The history scan will continue."
+                        f"{rs}"
                     )
             if (
                 messages_scanned == 1
@@ -306,48 +845,58 @@ def export_observed_authors(
             f"\n{error}{r} Telegram did not allow this account to read the "
             f"message history: {exc}{rs}"
         )
-    except errors.FloodWaitError as exc:
+    except (errors.FloodWaitError, errors.FloodPremiumWaitError) as exc:
         interrupted = True
         print(
             f"\n{error}{r} Telegram requested a {exc.seconds}-second flood wait. "
-            "The observed authors found so far will be saved."
+            "The evidence found so far will be saved."
             f"{rs}"
         )
     except errors.RPCError as exc:
         interrupted = True
         print(
             f"\n{error}{r} Telegram stopped the history scan: {exc}. "
-            "The observed authors found so far will be saved."
+            "The evidence found so far will be saved."
             f"{rs}"
         )
     except (ConnectionError, ValueError) as exc:
         interrupted = True
         print(
             f"\n{error}{r} The history scan stopped: {exc}. "
-            "The observed authors found so far will be saved."
+            "The evidence found so far will be saved."
+            f"{rs}"
+        )
+    except KeyboardInterrupt:
+        interrupted = True
+        print(
+            f"\n{error}{r} History scan interrupted. "
+            "The evidence found so far will be saved."
             f"{rs}"
         )
 
+    for observation in observations.values():
+        if observation.user_id in verified_current_ids:
+            observation.current_member_verified = True
+
     output.parent.mkdir(parents=True, exist_ok=True)
     with partial_output.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.writer(handle, lineterminator="\n")
-        writer.writerow(OBSERVED_AUTHOR_FIELDS)
-        today = datetime.datetime.now().date()
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=OBSERVED_EVIDENCE_FIELDS,
+            lineterminator="\n",
+        )
+        writer.writeheader()
+        today = datetime.datetime.now(datetime.timezone.utc).date()
         filtered_observations = [
             observation
             for observation in observations.values()
             if include_observation(observation, activity_choice, today)
         ]
+        filtered_observations.sort(
+            key=lambda observation: observation.user_id or 0
+        )
         for observation in filtered_observations:
-            writer.writerow(
-                [
-                    *member_row(group, observation.user),
-                    observation.message_count,
-                    _date_text(observation.first_observed),
-                    _date_text(observation.last_observed),
-                    "visible message history; membership unverified",
-                ]
-            )
+            writer.writerow(_evidence_row(group, observation))
 
     output_saved = not interrupted or bool(observations)
     if output_saved:
@@ -361,6 +910,9 @@ def export_observed_authors(
         interrupted=interrupted,
         history_unavailable=history_unavailable,
         output_saved=output_saved,
+        reaction_messages_scanned=reaction_messages_scanned,
+        reaction_pages_scanned=reaction_pages_scanned,
+        reaction_visibility_limited=reaction_visibility_limited,
     )
 
 
@@ -397,6 +949,7 @@ def export_members(
     written = 0
     list_unavailable = list_info.unavailable
     participants_seen = 0
+    current_member_ids: set[int] = set()
     enumeration_completed = False
 
     if list_unavailable:
@@ -418,11 +971,16 @@ def export_members(
                 print(f"{index}/{total_text}", end="\r")
                 if index % 100 == 0:
                     sleep(3)
-                if not member.bot and include_member(member, choice, today):
-                    write_member(writer, group, member)
-                    written += 1
+                if (
+                    not getattr(member, "bot", False)
+                    and not getattr(member, "deleted", False)
+                ):
+                    current_member_ids.add(member.id)
+                    if include_member(member, choice, today):
+                        write_member(writer, group, member)
+                        written += 1
             enumeration_completed = True
-        except errors.FloodWaitError as exc:
+        except (errors.FloodWaitError, errors.FloodPremiumWaitError) as exc:
             print(
                 f"\n{error}{r} Telegram requested a {exc.seconds}-second flood wait. "
                 f"{written} member(s) were saved before the interruption.{rs}"
@@ -466,7 +1024,12 @@ def export_members(
         partial_output.unlink(missing_ok=True)
     else:
         partial_output.replace(output)
-    return MemberExportResult(written, list_unavailable, complete)
+    return MemberExportResult(
+        written,
+        list_unavailable,
+        complete,
+        frozenset(current_member_ids),
+    )
 
 
 def main() -> int:
@@ -562,6 +1125,8 @@ def main() -> int:
                 group,
                 None,
                 activity_choice=choice,
+                source_account=phone,
+                verified_current_ids=result.current_member_ids,
             )
             if not observed.output_saved:
                 return 1
@@ -569,7 +1134,8 @@ def main() -> int:
                 " Partial results were saved." if observed.interrupted else ""
             )
             print(
-                f"\n{lg}{observed.authors_written} unique observed author(s) "
+                f"\n{lg}{observed.authors_written} unique evidence-backed "
+                "user(s) "
                 f"found in {observed.messages_scanned} visible message(s) and "
                 f"saved in {HIDDEN_MEMBERS_FILE}.{partial_text}{rs}\n"
             )

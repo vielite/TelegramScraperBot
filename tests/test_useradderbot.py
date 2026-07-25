@@ -1,3 +1,4 @@
+import csv
 import unittest
 import tempfile
 from pathlib import Path
@@ -28,6 +29,71 @@ class InputUserTests(unittest.TestCase):
 
         self.assertEqual(result, "cached-user")
         client.get_input_entity.assert_called_once_with(123)
+
+
+class CsvCompatibilityTests(unittest.TestCase):
+    def test_enriched_evidence_csv_is_read_and_preserved(self):
+        row = {
+            "username": "alice",
+            "user_id": "11",
+            "access_hash": "111",
+            "group": "source",
+            "group_id": "1",
+            "status": "",
+            "authored_messages": "2",
+            "join_events": "1",
+            "reaction_messages": "3",
+            "leave_events": "0",
+            "last_membership_event": "2026-07-24T12:00:00+00:00",
+            "last_membership_event_type": "service_join",
+            "first_observed": "2026-07-20T12:00:00+00:00",
+            "last_observed": "2026-07-24T12:00:00+00:00",
+            "sources": "message_author;reaction;service_join",
+            "source_account": "+111",
+            "membership_status": "historically_joined",
+        }
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "hidden_members.csv"
+            with source.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.DictWriter(
+                    handle,
+                    fieldnames=useradderbot.EVIDENCE_CSV_FIELDS,
+                )
+                writer.writeheader()
+                writer.writerow(row)
+
+            users = useradderbot.read_users(source)
+            rewritten = Path(directory) / "rewritten.csv"
+            useradderbot.write_users(rewritten, users)
+            with rewritten.open(encoding="utf-8", newline="") as handle:
+                rewritten_row = next(csv.DictReader(handle))
+
+        self.assertEqual(users[0]["user_id"], "11")
+        self.assertEqual(rewritten_row, row)
+
+    def test_legacy_csv_remains_legacy_when_rewritten(self):
+        users = [
+            {
+                "username": "alice",
+                "user_id": "11",
+                "access_hash": "111",
+                "group": "source",
+                "group_id": "1",
+                "status": "",
+            }
+        ]
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "members.csv"
+            useradderbot.write_users(output, users)
+            with output.open(encoding="utf-8", newline="") as handle:
+                rows = csv.DictReader(handle)
+                fieldnames = rows.fieldnames
+                loaded = list(rows)
+
+        self.assertEqual(fieldnames, useradderbot.CSV_FIELDS)
+        self.assertEqual(loaded[0]["user id"], "11")
 
 
 class MenuInputTests(unittest.TestCase):

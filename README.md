@@ -2,9 +2,8 @@
 
 TelegramScraperBot exports member lists that Telegram exposes to the selected
 account. When that list is unavailable, it can create a separate
-activity-based export of users observed as authors in message history visible
-to the account. It can distribute consented member invitations across multiple
-user accounts.
+evidence-based export from message history visible to the account. It can
+distribute consented member invitations across multiple user accounts.
 
 ## Features
 
@@ -13,7 +12,8 @@ user accounts.
 - Public groups by username or link
 - Private groups by invite link or the exact name of an already joined group
 - Member activity filters and a separate administrator export
-- Secondary observed-author export from accessible message history
+- Secondary evidence export from accessible messages, service events, and
+  visible reaction lists
 - Multiple account sessions and CSV work distribution
 - Windows and Linux worker launching
 
@@ -83,23 +83,43 @@ Choose an account, then enter one of:
 Direct exports are written to `members/members.csv` and, when requested,
 `members/admins.csv`. If Telegram does not expose the member list, interrupts
 the export, or returns fewer participants than the group's reported count, the
-tool offers to scan all accessible history for unique user authors. A complete
-direct enumeration skips that prompt even when activity filters or bot
-exclusion reduce the number of CSV rows. The secondary scan starts immediately
-after confirmation without a separate history-limit prompt.
+tool offers to scan all accessible history for user evidence. A complete direct
+enumeration skips that prompt even when activity filters or bot exclusion
+reduce the number of CSV rows. The secondary scan starts immediately after
+confirmation without a separate history-limit prompt.
 
 The secondary result is written separately to
-`members/hidden_members.csv`. It records the number of observed messages and
-the first and last observation within the scanned history. The selected
-activity filter is applied to the last observed message date rather than the
-author's possibly private presence status. “Not active in the last month”
-therefore means no message from that observed author was found in that window;
-it does not prove inactivity.
+`members/hidden_members.csv`. It combines:
 
-This export is not a complete or confirmed-current membership list: silent
-members are absent, authors may have left, inaccessible or deleted history is
-unavailable, and anonymous or send-as-channel posts cannot identify a user.
-Bots, deleted accounts, service messages, and unresolved senders are excluded.
+- human users who authored visible messages;
+- users named by visible add, join-by-link, join-by-request, and leave/removal
+  service messages; and
+- human reaction identities that Telegram makes visible. Reaction lists are
+  fetched page by page only when Telegram reports `can_see_list`; denied,
+  anonymous, bot, deleted-user, and send-as-channel reactions are skipped.
+
+Evidence columns include `user_id`, `username`, `authored_messages`,
+`join_events`, `reaction_messages`, `last_membership_event`, `first_observed`,
+`last_observed`, `sources`, `source_account`, and `membership_status`.
+Membership status means:
+
+- `current_member_verified`: also seen in the direct member enumeration;
+- `historically_joined`: an add or join event was observed;
+- `observed_active`: the user authored or reacted to a visible message;
+- `left_or_removed`: the newest relevant evidence is a leave/removal event;
+- `membership_unverified`: evidence exists but current membership is unknown.
+
+An old join event or a reaction does not prove current membership. Activity
+filters use the latest authored-message or reaction activity, not join/leave
+events or the user's possibly private presence status. “Not active in the last
+month” therefore means no visible authored message or reaction was found in
+that window; it does not prove inactivity.
+
+This export is not a complete membership list: silent members are absent,
+inaccessible or deleted history is unavailable, and anonymous or
+send-as-channel activity cannot identify a user. Access hashes are tied to the
+account/session that obtained them, so keep each value with its
+`source_account` and do not assume it is portable to another account.
 
 ## Add members
 
