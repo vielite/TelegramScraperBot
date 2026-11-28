@@ -26,6 +26,7 @@ from account_store import (
     load_settings,
     save_settings,
 )
+from license_check import require_license
 from telegram_groups import GroupResolutionError, join_group
 
 
@@ -737,6 +738,7 @@ def menu_main() -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    require_license()
     args = sys.argv[1:] if argv is None else argv
     if not args:
         return menu_main()

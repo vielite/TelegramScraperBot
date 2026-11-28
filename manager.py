@@ -20,6 +20,7 @@ from account_store import (
     normalize_phone,
     save_settings,
 )
+from license_check import require_license
 
 
 init()
@@ -221,6 +222,7 @@ def load_initial_settings() -> tuple[TelegramSettings | None, str | None]:
 
 
 def main() -> None:
+    require_license()
     settings, notice = load_initial_settings()
     while True:
         clear_screen()

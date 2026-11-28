@@ -23,6 +23,7 @@ from telethon.tl.types import (
 )
 
 from account_store import ConfigurationError, load_settings
+from license_check import require_license
 from telegram_groups import GroupResolutionError, participant_list_info, resolve_group
 
 
@@ -1033,6 +1034,7 @@ def export_members(
 
 
 def main() -> int:
+    require_license()
     clear_screen()
     banner()
     print(f"  {r}Version: {w}1.4 {r}| Author: {w}vielite{rs}\n")
@@ -1134,10 +1136,8 @@ def main() -> int:
                 " Partial results were saved." if observed.interrupted else ""
             )
             print(
-                f"\n{lg}{observed.authors_written} unique evidence-backed "
-                "user(s) "
-                f"found in {observed.messages_scanned} visible message(s) and "
-                f"saved in {HIDDEN_MEMBERS_FILE}.{partial_text}{rs}\n"
+                f"\n{lg}{observed.authors_written} additional user(s) found "
+                f"and saved in {HIDDEN_MEMBERS_FILE}.{partial_text}{rs}\n"
             )
             return 0
 

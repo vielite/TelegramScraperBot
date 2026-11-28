@@ -452,6 +452,9 @@ class SecondaryExportDefaultsTests(unittest.TestCase):
 
 class MainFallbackTests(unittest.TestCase):
     def setUp(self):
+        licence = patch.object(scraperbot, "require_license")
+        licence.start()
+        self.addCleanup(licence.stop)
         self.client = Mock()
         self.group = SimpleNamespace(id=1, title="Private")
         self.settings = SimpleNamespace(

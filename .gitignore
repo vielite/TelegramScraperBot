@@ -25,3 +25,8 @@ venv/
 .vscode/
 .idea/
 .DS_Store
+
+# Subscription licence (issued per client) and clock state
+license.key
+.license_state
+*.pem
