@@ -31,10 +31,30 @@ Run:
 
 Choose option 1 to add accounts.
 
-- Enter each phone number.
+- Enter each phone number in international or local format.
+  German examples: +49 151 12345678, +49 (0) 151 12345678,
+  0049 151 12345678, 0151 12345678, or 151 12345678.
+- Numbers are normalized to international format (+49... by default) before
+  they are saved and sent to Telegram.
+- For national-format numbers from another country, set
+  DEFAULT_PHONE_COUNTRY_CODE in .env (default 49 for Germany).
 - API credentials are loaded from .env and are never requested in the menu.
 - The same .env credentials are used for every account.
 - Restart the bot after changing .env.
+
+Login prefers the Telegram app. Press Enter to show a QR code, then scan it in
+Telegram on the phone where that account is already signed in:
+
+    Settings > Devices > Link Desktop Device
+
+This avoids waiting for an SMS. If the account is not signed in on a phone yet,
+choose the SMS/login-code option instead.
+
+When Telegram sends a login code, the prompt says where it went: the Telegram
+app on another logged-in device, SMS, a phone call, email, or a flash/missed
+call. Enter r at the code prompt to request a new code, or s to skip the
+account. If the code went to the Telegram app, check Telegram on a device where
+that account is already signed in.
 
 Older vars.txt files are migrated automatically. Legacy phone numbers are
 retained, but credentials stored in vars.txt or telegram_config.json are

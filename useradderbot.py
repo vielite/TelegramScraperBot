@@ -11,7 +11,6 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass
-from getpass import getpass
 from pathlib import Path
 
 import pyfiglet
@@ -26,7 +25,7 @@ from account_store import (
     load_settings,
     save_settings,
 )
-from license_check import require_license
+from telegram_auth import authorize
 from telegram_groups import GroupResolutionError, join_group
 
 
@@ -267,8 +266,8 @@ def add_members(
             added += 1
             processed = index + 1
             print(f"{attempt}{g} Added user {user['user_id']}.{rs}")
-            print(f"{sleep_notice}{g} Sleeping 30 seconds.{rs}")
-            time.sleep(30)
+            print(f"{sleep_notice}{g} Sleeping 20 minutes.{rs}")
+            time.sleep(1200)
         except errors.UserAlreadyParticipantError:
             processed = index + 1
             print(f"{info}{ye} User {user['user_id']} is already a member.{rs}")
@@ -393,25 +392,6 @@ def prompt_account_selection(accounts: list[str]) -> list[str]:
             return parse_account_selection(raw, accounts)
         except ValueError as exc:
             print(f"{error}{r} {exc}{rs}")
-
-
-def authorize(client: TelegramClient, phone: str) -> bool:
-    client.connect()
-    if client.is_user_authorized():
-        return True
-
-    client.send_code_request(phone)
-    code = input(
-        f"{info}{g} Login code for {w}{phone}{g} "
-        f"[s to skip]: {r}"
-    ).strip()
-    if code.lower() == "s":
-        return False
-    try:
-        client.sign_in(phone, code)
-    except errors.SessionPasswordNeededError:
-        client.sign_in(password=getpass(f"{info}{g} Two-step password: {r}"))
-    return True
 
 
 def prepare_accounts(
@@ -738,7 +718,6 @@ def menu_main() -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    require_license()
     args = sys.argv[1:] if argv is None else argv
     if not args:
         return menu_main()

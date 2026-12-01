@@ -9,7 +9,10 @@ from account_store import (
     TelegramSettings,
     load_settings,
     migrate_legacy_settings,
+    normalize_phone,
+    phone_warning,
     save_settings,
+    validate_phone,
 )
 
 
@@ -117,6 +120,41 @@ class AccountStoreTests(unittest.TestCase):
                     root / "missing-vars.txt",
                     env,
                 )
+
+
+class PhoneNormalizationTests(unittest.TestCase):
+    def test_german_formats_become_e164(self):
+        expected = "+4915112345678"
+        for raw in (
+            "+49 151 12345678",
+            "+49 (0) 151 12345678",
+            "0049 151 12345678",
+            "0151 12345678",
+            "151 12345678",
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(normalize_phone(raw), expected)
+
+    def test_international_numbers_are_preserved(self):
+        self.assertEqual(normalize_phone("+675 8266 1137"), "+67582661137")
+        self.assertEqual(normalize_phone("+1 11"), "+111")
+
+    def test_validation_accepts_german_formats(self):
+        self.assertIsNone(validate_phone("+4915112345678"))
+        self.assertIsNone(validate_phone("0151 12345678"))
+        self.assertIsNone(validate_phone("+49 (0) 151 12345678"))
+
+    def test_validation_rejects_unusable_numbers(self):
+        self.assertIsNotNone(validate_phone(""))
+        self.assertIsNotNone(validate_phone("123"))
+        self.assertIsNotNone(validate_phone("+0151123456789"))
+
+    def test_german_landline_warning(self):
+        self.assertIsNotNone(phone_warning("+49 5565 532938"))
+        self.assertIsNotNone(phone_warning("+49 30 123456"))
+        self.assertIsNone(phone_warning("+49 151 12345678"))
+        self.assertIsNone(phone_warning("+49 176 12345678"))
+        self.assertIsNone(phone_warning("+44 20 7946 0018"))
 
 
 if __name__ == "__main__":

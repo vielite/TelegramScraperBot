@@ -23,7 +23,7 @@ from telethon.tl.types import (
 )
 
 from account_store import ConfigurationError, load_settings
-from license_check import require_license
+from telegram_auth import authorize
 from telegram_groups import GroupResolutionError, participant_list_info, resolve_group
 
 
@@ -1034,7 +1034,6 @@ def export_members(
 
 
 def main() -> int:
-    require_license()
     clear_screen()
     banner()
     print(f"  {r}Version: {w}1.4 {r}| Author: {w}vielite{rs}\n")
@@ -1063,7 +1062,9 @@ def main() -> int:
     )
     try:
         try:
-            client.start(phone=phone)
+            if not authorize(client, phone):
+                print(f"{error}{r} Login cancelled for {phone}.{rs}")
+                return 1
         except errors.PhoneNumberBannedError:
             print(f"{error}{w}{phone}{r} is banned.{rs}")
             print(f"{error}{lg} Run {w}manager.py{lg} to remove it.{rs}")

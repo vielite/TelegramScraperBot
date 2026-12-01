@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import random
-import re
 from pathlib import Path
 from time import sleep
 
@@ -17,10 +16,12 @@ from account_store import (
     TelegramSettings,
     load_settings,
     migrate_legacy_settings,
+    migrate_session_name,
     normalize_phone,
     save_settings,
+    validate_phone,
 )
-from license_check import require_license
+from telegram_auth import authorize
 
 
 init()
@@ -66,20 +67,23 @@ def require_settings(
     return loaded
 
 
-def valid_phone(phone: str) -> bool:
-    return re.fullmatch(r"\+?\d+", phone) is not None
-
-
 def add_accounts(settings: TelegramSettings | None) -> TelegramSettings:
     settings = require_settings(settings)
     assert settings is not None
 
     newly_added: list[str] = []
     while True:
-        phone = normalize_phone(input(f"\n{lg}Enter Phone Number: {r}"))
-        if not valid_phone(phone):
-            print(f"{r}[!] Use digits only, optionally beginning with +.{n}")
+        raw_phone = input(f"\n{lg}Enter Phone Number: {r}").strip()
+        phone = normalize_phone(raw_phone)
+        problem = validate_phone(phone)
+        if problem:
+            print(f"{r}[!] {problem}{n}")
+            print(
+                f"{ye}[i] German numbers can be entered as +49..., 0049..., "
+                f"0151..., or +49 (0) 151....{n}"
+            )
             continue
+        migrate_session_name(raw_phone, phone)
         if phone in settings.accounts or phone in newly_added:
             print(f"{ye}[i] {phone} is already stored.{n}")
         else:
@@ -106,8 +110,10 @@ def add_accounts(settings: TelegramSettings | None) -> TelegramSettings:
             settings.api_hash,
         )
         try:
-            client.start(phone=phone)
-            print(f"{lg}[+] Logged in - {phone}{n}")
+            if authorize(client, phone):
+                print(f"{lg}[+] Logged in - {phone}{n}")
+            else:
+                print(f"{ye}[i] Skipped login for {phone}.{n}")
         except PhoneNumberBannedError:
             print(f"{r}[!] {phone} is banned; use option 2 to remove it.{n}")
         except Exception as exc:
@@ -134,7 +140,7 @@ def filter_banned_accounts(settings: TelegramSettings | None) -> TelegramSetting
         try:
             client.connect()
             if not client.is_user_authorized():
-                client.start(phone=phone)
+                authorize(client, phone)
         except PhoneNumberBannedError:
             print(f"{r}[!] {phone} is banned.{n}")
             banned.append(phone)
@@ -222,7 +228,6 @@ def load_initial_settings() -> tuple[TelegramSettings | None, str | None]:
 
 
 def main() -> None:
-    require_license()
     settings, notice = load_initial_settings()
     while True:
         clear_screen()

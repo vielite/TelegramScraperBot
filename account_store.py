@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import pickle
+import re
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,8 +24,22 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 ENV_PATH = PROJECT_ROOT / ".env"
 CONFIG_PATH = PROJECT_ROOT / "telegram_config.json"
 LEGACY_CONFIG_PATH = PROJECT_ROOT / "vars.txt"
+SESSIONS_DIR = PROJECT_ROOT / "sessions"
 API_ID_KEY = "TELEGRAM_API_ID"
 API_HASH_KEY = "TELEGRAM_API_HASH"
+
+
+def _default_country_code() -> str:
+    value = os.environ.get("DEFAULT_PHONE_COUNTRY_CODE")
+    if not value:
+        try:
+            value = dotenv_values(ENV_PATH).get("DEFAULT_PHONE_COUNTRY_CODE")
+        except (OSError, UnicodeError):
+            value = None
+    return str(value or "49").strip().lstrip("+").lstrip("0") or "49"
+
+
+DEFAULT_COUNTRY_CODE = _default_country_code()
 
 
 class ConfigurationError(ValueError):
@@ -44,10 +59,114 @@ class MigrationResult:
     credential_pair_count: int
 
 
-def normalize_phone(phone: object) -> str:
-    """Return a phone number without whitespace."""
+def normalize_phone(phone: object, default_country_code: str | None = None) -> str:
+    """Return an E.164-style phone number, tolerating common local formats.
 
-    return "".join(str(phone).split())
+    ``+49 151 ...``, ``0049 151 ...``, ``0151 ...`` and ``+49 (0) 151 ...``
+    all become ``+49151...``. Numbers from other countries should start with
+    ``+`` or ``00``; otherwise the configured default country code is used.
+    """
+
+    raw = str(phone).strip()
+    if not raw:
+        return ""
+
+    country_code = (
+        (default_country_code or DEFAULT_COUNTRY_CODE).lstrip("+").lstrip("0")
+        or "49"
+    )
+    has_plus = raw.startswith("+")
+    digits = re.sub(r"\D", "", raw)
+    if not digits:
+        return ""
+
+    if has_plus:
+        normalized = digits
+    elif digits.startswith("00"):
+        normalized = digits[2:]
+    elif digits.startswith("0"):
+        normalized = country_code + digits[1:]
+    else:
+        normalized = digits
+
+    # German numbers are often written as +49 (0) 151 ...; drop the trunk 0.
+    if normalized.startswith("490"):
+        normalized = "49" + normalized[3:]
+
+    # German mobile numbers are sometimes entered without the leading 0.
+    if (
+        not has_plus
+        and not raw.startswith("0")
+        and not digits.startswith("00")
+        and country_code == "49"
+        and len(digits) in (10, 11)
+        and digits[:2] in {"15", "16", "17"}
+    ):
+        normalized = "49" + digits
+
+    return f"+{normalized}"
+
+
+def validate_phone(
+    phone: object,
+    default_country_code: str | None = None,
+) -> str | None:
+    """Return an error message for an unusable phone number, else ``None``."""
+
+    normalized = normalize_phone(phone, default_country_code)
+    if not normalized:
+        return "Enter a phone number."
+
+    digits = normalized[1:]
+    if not digits.isdigit():
+        return "Phone number must contain digits."
+    if not 8 <= len(digits) <= 15:
+        return "Phone number must contain 8-15 digits including the country code."
+    if digits.startswith("0"):
+        return "Phone number cannot start with 0 after the country code."
+    return None
+
+
+def phone_warning(phone: object) -> str | None:
+    """Return a hint for numbers that Telegram may reject for SMS login."""
+
+    normalized = normalize_phone(phone)
+    if not normalized.startswith("+49"):
+        return None
+
+    national = normalized[3:]
+    if national.startswith(("15", "16", "17")):
+        return None
+
+    return (
+        f"{normalized} looks like a German landline. Telegram usually needs "
+        "a mobile number for SMS login; use the Telegram app QR login if the "
+        "account is already signed in on a phone."
+    )
+
+
+def session_path(phone: str) -> Path:
+    """Return the session file path for a phone number."""
+
+    return SESSIONS_DIR / phone
+
+
+def migrate_session_name(old: str, new: str) -> None:
+    """Rename old-format session files to the normalized phone number."""
+
+    if not old or old == new:
+        return
+
+    sources = {old, "".join(str(old).split())}
+    for source in sources:
+        for suffix in (".session", ".session-journal"):
+            old_path = SESSIONS_DIR / f"{source}{suffix}"
+            new_path = SESSIONS_DIR / f"{new}{suffix}"
+            if old_path.exists() and not new_path.exists():
+                try:
+                    old_path.rename(new_path)
+                except OSError:
+                    pass
 
 
 def _deduplicate_phones(phones: Iterable[object]) -> list[str]:
@@ -181,8 +300,10 @@ def migrate_legacy_settings(
     for record in records:
         if not isinstance(record, (list, tuple)) or len(record) < 3:
             continue
-        phone = normalize_phone(record[2])
+        raw_phone = str(record[2]).strip()
+        phone = normalize_phone(raw_phone)
         if phone:
+            migrate_session_name(raw_phone, phone)
             phones.append(phone)
         try:
             api_id = int(record[0])
@@ -240,11 +361,24 @@ def load_settings(
     except OSError as exc:
         raise ConfigurationError(f"Cannot read {path}: {exc}") from exc
 
+    raw_accounts = data.get("accounts", []) if isinstance(data, dict) else []
+    normalized_changed = False
+    if isinstance(raw_accounts, list):
+        for raw_phone in raw_accounts:
+            if not isinstance(raw_phone, str):
+                continue
+            normalized = normalize_phone(raw_phone)
+            if normalized != raw_phone:
+                migrate_session_name(raw_phone, normalized)
+                normalized_changed = True
+
     settings = TelegramSettings(
         api_id=api_id,
         api_hash=api_hash,
         accounts=_validate_accounts(data),
     )
-    if isinstance(data, dict) and ("api_id" in data or "api_hash" in data):
+    if normalized_changed or (
+        isinstance(data, dict) and ("api_id" in data or "api_hash" in data)
+    ):
         save_settings(settings, path)
     return settings

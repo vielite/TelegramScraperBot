@@ -8,6 +8,12 @@ distribute consented member invitations across multiple user accounts.
 ## Features
 
 - Telegram API credentials loaded from a local `.env` file
+- Phone numbers normalized to international format, including German
+  `0151...`, `0049...`, and `+49 (0)...` forms
+- Telegram app QR login is preferred, so no SMS code is needed when the
+  account is already signed in on a phone
+- Login prompts show whether a code was sent to the Telegram app, SMS, a call,
+  or email, with resend and skip options
 - Automatic phone-account migration from the old `vars.txt` format
 - Public groups by username or link
 - Private groups by invite link or the exact name of an already joined group
@@ -30,6 +36,9 @@ Python 3.10 or newer is recommended.
 ```bash
 python -m pip install -r requirements.txt
 ```
+
+`qrcode` is included for the Telegram app QR login. If it is missing, the
+manager falls back to the login-code flow.
 
 ## Configure API credentials
 
@@ -59,6 +68,35 @@ Choose option 1 and add as many phone numbers as needed. API credentials are
 never requested interactively. Phone numbers are saved locally in
 `telegram_config.json`, which is ignored by Git and contains no API
 credentials.
+
+Phone numbers are normalized to international format before they are saved and
+sent to Telegram. German numbers can be entered in any of these forms:
+
+- `+49 151 12345678`
+- `+49 (0) 151 12345678`
+- `0049 151 12345678`
+- `0151 12345678`
+- `151 12345678`
+
+Numbers from other countries should start with `+` or `00`. For national-format
+numbers, set `DEFAULT_PHONE_COUNTRY_CODE` in `.env` (default `49`, Germany).
+Existing session files are renamed automatically when a stored number is
+normalized.
+
+Login prefers the Telegram app. After adding a number, press Enter to show a
+QR code, then scan it with the Telegram app on the phone where that account is
+already signed in:
+
+**Settings > Devices > Link Desktop Device**
+
+This authorizes the scraper without waiting for an SMS. If the account is not
+signed in on any phone yet, choose the SMS/login-code option instead.
+
+When a login code is requested, the manager prints where Telegram sent it: the
+Telegram app on another device, SMS, a phone call, email, or a flash/missed
+call. At the code prompt, enter `r` to request a new code or `s` to skip that
+account. If the code went to the Telegram app, open Telegram on a device where
+the account is already signed in.
 
 If an older `vars.txt` or credential-bearing `telegram_config.json` exists,
 the manager retains the phone numbers and ignores the old stored credentials.
