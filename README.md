@@ -182,6 +182,13 @@ untouched source backup and a resumable batch CSV for every phone account.
 Rows that were not distributed remain in the source CSV. If a worker cannot
 be launched, its rows are returned to the source CSV.
 
+Progress is saved after each successful invite, so stopping a worker does not
+re-invite people it already added. By default a worker waits 20 minutes after
+each successful invite and pauses for 2 minutes after every 50 rows. These
+delays can be adjusted in `.env` with `TELEGRAM_ADD_DELAY_SECONDS`,
+`TELEGRAM_ADD_BATCH_SIZE`, and `TELEGRAM_ADD_BATCH_DELAY_SECONDS`; keep the
+defaults unless the account has proven it can safely invite faster.
+
 For a private group, every selected sending account must be able to access it.
 Accounts also need permission to invite members. “Members per phone” is the
 number of CSV rows assigned to that account; actual additions may be fewer

@@ -4,6 +4,8 @@ import tempfile
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from telethon import errors
+
 import useradderbot
 from account_store import TelegramSettings
 from useradderbot import (
@@ -96,6 +98,99 @@ class CsvCompatibilityTests(unittest.TestCase):
         self.assertEqual(loaded[0]["user id"], "11")
 
 
+class AddMembersPacingTests(unittest.TestCase):
+    @staticmethod
+    def _users() -> list[dict[str, str]]:
+        return [
+            {
+                "username": f"user{index}",
+                "user_id": str(index),
+                "access_hash": str(index * 10),
+                "group": "source",
+                "group_id": "1",
+                "status": "",
+            }
+            for index in range(2)
+        ]
+
+    def test_no_post_add_wait_after_last_user(self):
+        users = self._users()
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "batch.csv"
+            useradderbot.write_users(source, users)
+            with (
+                patch.object(useradderbot, "input_user", return_value="target"),
+                patch.object(useradderbot, "invite_user"),
+                patch.object(useradderbot, "ADD_DELAY_SECONDS", 999),
+                patch.object(useradderbot, "ADD_BATCH_DELAY_SECONDS", 0),
+                patch.object(useradderbot, "save_remaining"),
+                patch("useradderbot.time.sleep") as sleep,
+                patch("builtins.print"),
+            ):
+                added = useradderbot.add_members(Mock(), Mock(), users, source)
+
+        self.assertEqual(added, 2)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [999])
+
+    def test_interrupt_during_post_add_wait_excludes_added_user(self):
+        users = self._users()
+        saved_remaining = []
+
+        def record_save(_source, remaining):
+            saved_remaining.append([row["user_id"] for row in remaining])
+
+        with (
+            patch.object(useradderbot, "input_user", return_value="target"),
+            patch.object(useradderbot, "invite_user"),
+            patch.object(useradderbot, "ADD_DELAY_SECONDS", 999),
+            patch.object(useradderbot, "ADD_BATCH_DELAY_SECONDS", 0),
+            patch.object(useradderbot, "save_remaining", side_effect=record_save),
+            patch("useradderbot.time.sleep", side_effect=KeyboardInterrupt),
+            patch("builtins.print"),
+        ):
+            added = useradderbot.add_members(
+                Mock(),
+                Mock(),
+                users,
+                Path("batch.csv"),
+            )
+
+        self.assertEqual(added, 1)
+        self.assertEqual(saved_remaining[-1], [users[1]["user_id"]])
+
+    def test_premium_flood_wait_preserves_remaining_rows(self):
+        users = self._users()
+        saved_remaining = []
+
+        def record_save(_source, remaining):
+            saved_remaining.append([row["user_id"] for row in remaining])
+
+        with (
+            patch.object(useradderbot, "input_user", return_value="target"),
+            patch.object(
+                useradderbot,
+                "invite_user",
+                side_effect=errors.FloodPremiumWaitError(None, capture=5),
+            ),
+            patch.object(useradderbot, "ADD_DELAY_SECONDS", 0),
+            patch.object(useradderbot, "ADD_BATCH_DELAY_SECONDS", 0),
+            patch.object(useradderbot, "save_remaining", side_effect=record_save),
+            patch("builtins.print"),
+        ):
+            added = useradderbot.add_members(
+                Mock(),
+                Mock(),
+                users,
+                Path("batch.csv"),
+            )
+
+        self.assertEqual(added, 0)
+        self.assertEqual(
+            saved_remaining[-1],
+            [user["user_id"] for user in users],
+        )
+
+
 class MenuInputTests(unittest.TestCase):
     def test_account_count_is_limited_to_configured_accounts(self):
         with (
@@ -159,7 +254,11 @@ class MenuInputTests(unittest.TestCase):
                     "prompt_account_selection",
                     return_value=["+111", "+222"],
                 ),
-                patch.object(useradderbot, "prompt_positive_int", return_value=3),
+                patch.object(
+                    useradderbot,
+                    "prompt_positive_int",
+                    return_value=3,
+                ) as prompt_count,
                 patch(
                     "builtins.input",
                     side_effect=["destination", "y"],
@@ -193,6 +292,7 @@ class MenuInputTests(unittest.TestCase):
                 len(useradderbot.read_users(job / "source_backup.csv")),
                 8,
             )
+            self.assertEqual(prompt_count.call_args.kwargs["maximum"], 8)
 
 
 if __name__ == "__main__":

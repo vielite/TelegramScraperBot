@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pyfiglet
 from colorama import Fore, init
+from dotenv import dotenv_values
 from telethon import errors, functions, types
 from telethon.sync import TelegramClient
 from telethon.utils import get_peer_id
@@ -44,6 +45,7 @@ sleep_notice = g + "[" + w + "*" + g + "]" + rs
 error = g + "[" + r + "!" + g + "]" + rs
 
 PROJECT_ROOT = Path(__file__).resolve().parent
+ENV_PATH = PROJECT_ROOT / ".env"
 SESSIONS_DIR = PROJECT_ROOT / "sessions"
 MEMBERS_DIR = PROJECT_ROOT / "members"
 JOBS_DIR = MEMBERS_DIR / "jobs"
@@ -79,6 +81,60 @@ LEGACY_REQUIRED_CSV_FIELDS = set(CSV_FIELDS[:5])
 EVIDENCE_REQUIRED_CSV_FIELDS = set(EVIDENCE_CSV_FIELDS[:5])
 EVIDENCE_OPTIONAL_CSV_FIELDS = EVIDENCE_CSV_FIELDS[6:]
 REQUIRED_CSV_FIELDS = LEGACY_REQUIRED_CSV_FIELDS
+
+# Invite pacing. The defaults are deliberately conservative because Telegram
+# rate-limits invites per account. They can be lowered (or raised) in .env once
+# an account has proven that it can safely invite faster.
+DEFAULT_ADD_DELAY_SECONDS = 1200.0
+DEFAULT_ADD_BATCH_SIZE = 50
+DEFAULT_ADD_BATCH_DELAY_SECONDS = 120.0
+
+
+def _env_number(name: str, default: float, *, minimum: float = 0.0) -> float:
+    """Read a non-negative numeric setting from the environment or .env."""
+
+    raw = os.environ.get(name)
+    if raw is None:
+        try:
+            raw = dotenv_values(ENV_PATH).get(name)
+        except (OSError, UnicodeError):
+            raw = None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if value < minimum:
+        return default
+    return value
+
+
+ADD_DELAY_SECONDS = _env_number(
+    "TELEGRAM_ADD_DELAY_SECONDS",
+    DEFAULT_ADD_DELAY_SECONDS,
+)
+ADD_BATCH_SIZE = int(
+    _env_number(
+        "TELEGRAM_ADD_BATCH_SIZE",
+        DEFAULT_ADD_BATCH_SIZE,
+        minimum=1,
+    )
+)
+ADD_BATCH_DELAY_SECONDS = _env_number(
+    "TELEGRAM_ADD_BATCH_DELAY_SECONDS",
+    DEFAULT_ADD_BATCH_DELAY_SECONDS,
+)
+
+
+def _format_duration(seconds: float) -> str:
+    total = int(round(seconds))
+    if total <= 0:
+        return "0 seconds"
+    minutes, remainder = divmod(total, 60)
+    if minutes and remainder:
+        return f"{minutes} min {remainder} s"
+    if minutes:
+        return f"{minutes} minute(s)"
+    return f"{total} second(s)"
 
 
 @dataclass(frozen=True)
@@ -255,19 +311,37 @@ def add_members(
 ) -> int:
     added = 0
     processed = 0
+    total = len(users)
 
     for index, user in enumerate(users):
-        if index > 0 and index % 50 == 0:
-            print(f"{sleep_notice}{g} Sleeping 2 minutes to reduce flood risk.{rs}")
-            time.sleep(120)
         try:
+            if index > 0 and index % ADD_BATCH_SIZE == 0:
+                delay = ADD_BATCH_DELAY_SECONDS
+                if delay > 0:
+                    print(
+                        f"{sleep_notice}{g} Sleeping {_format_duration(delay)} "
+                        f"to reduce flood risk.{rs}"
+                    )
+                    time.sleep(delay)
+
             target_user = input_user(client, user)
             invite_user(client, group, target_user)
             added += 1
             processed = index + 1
             print(f"{attempt}{g} Added user {user['user_id']}.{rs}")
-            print(f"{sleep_notice}{g} Sleeping 20 minutes.{rs}")
-            time.sleep(1200)
+
+            # Persist progress before the long wait. If the worker is
+            # interrupted or crashes, an already-added user must not be kept in
+            # the resumable CSV and invited a second time.
+            save_remaining(source, users[processed:])
+
+            if processed < total:
+                delay = ADD_DELAY_SECONDS
+                if delay > 0:
+                    print(
+                        f"{sleep_notice}{g} Sleeping {_format_duration(delay)}.{rs}"
+                    )
+                    time.sleep(delay)
         except errors.UserAlreadyParticipantError:
             processed = index + 1
             print(f"{info}{ye} User {user['user_id']} is already a member.{rs}")
@@ -275,21 +349,21 @@ def add_members(
             processed = index + 1
             print(f"{error}{r} User {user['user_id']} blocks group invitations.{rs}")
         except errors.PeerFloodError:
-            save_remaining(source, users[index:])
+            save_remaining(source, users[processed:])
             print(
                 f"{error}{r} Telegram raised PeerFloodError. "
                 f"The current and remaining users were kept in {source}.{rs}"
             )
             return added
-        except errors.FloodWaitError as exc:
-            save_remaining(source, users[index:])
+        except errors.FloodError as exc:
+            save_remaining(source, users[processed:])
             print(
                 f"{error}{r} Telegram requested a {exc.seconds}-second wait. "
                 f"The current and remaining users were kept in {source}.{rs}"
             )
             return added
         except (errors.ChatAdminRequiredError, errors.ChatWriteForbiddenError) as exc:
-            save_remaining(source, users[index:])
+            save_remaining(source, users[processed:])
             print(f"{error}{r} This account cannot invite users: {exc}{rs}")
             return added
         except (ValueError, TypeError) as exc:
@@ -301,11 +375,11 @@ def add_members(
                 f"{error}{r} Telegram rejected user {user['user_id']}: {exc}{rs}"
             )
         except KeyboardInterrupt:
-            save_remaining(source, users[index:])
+            save_remaining(source, users[processed:])
             print(f"\n{error}{r} Interrupted. Remaining users kept in {source}.{rs}")
             return added
         except Exception as exc:
-            save_remaining(source, users[index:])
+            save_remaining(source, users[processed:])
             print(
                 f"{error}{r} Unexpected error: {exc}. "
                 f"The current and remaining users were kept in {source}.{rs}"
@@ -551,7 +625,8 @@ def run_operation() -> bool:
     display_accounts(settings.accounts)
     requested_accounts = prompt_account_selection(settings.accounts)
     members_per_account = prompt_positive_int(
-        f"{info}{g} How many CSV members should each phone process? {r}"
+        f"{info}{g} How many CSV members should each phone process? {r}",
+        maximum=len(users),
     )
     group_reference = input(
         f"{info}{g} Destination public username/link, private invite link, "

@@ -149,6 +149,13 @@ cannot launch are returned to the source CSV. The number entered for each
 phone controls attempted CSV rows, not guaranteed additions; Telegram privacy
 settings, existing membership, permissions, and rate limits still apply.
 
+Progress is saved after each successful invite, so stopping a worker does not
+re-invite people it already added. By default a worker waits 20 minutes after
+each successful invite and pauses for 2 minutes after every 50 rows. Adjust
+these delays in .env with TELEGRAM_ADD_DELAY_SECONDS,
+TELEGRAM_ADD_BATCH_SIZE, and TELEGRAM_ADD_BATCH_DELAY_SECONDS only if the
+account can safely invite faster.
+
 For compatibility, running python tgadderbot.py opens the same menu.
 
 
